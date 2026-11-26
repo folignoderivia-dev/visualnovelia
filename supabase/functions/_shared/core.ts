@@ -25,18 +25,83 @@ export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID
 /** String segura, aparada e com limite. */
 export const s = (v: unknown, max = 600): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')
 
-// ------------------------------------------------------------------ parsing
-export function parseJson<T = any>(text: string): T {
-  const cleaned = (text ?? '').trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
+// ------------------------------------------------------------------ parsing & fallback
+export function cleanRawOutput(text: string): string {
+  if (!text) return ''
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+}
+
+export function extractBeatsFromRawText(
+  rawText: string,
+  npcs: { id: string; name?: string; nickname?: string }[] = []
+): { type: 'narration' | 'dialogue'; character_id: string | null; text: string; expression: string | null }[] {
+  const cleaned = cleanRawOutput(rawText).replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
+  if (!cleaned) return []
+
+  const paragraphs = cleaned.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)
+  const beats: { type: 'narration' | 'dialogue'; character_id: string | null; text: string; expression: string | null }[] = []
+
+  for (const para of paragraphs.slice(0, MAX_BEATS)) {
+    const match = para.match(/^[-*]?\s*([A-Za-zÀ-ÿ0-9\s]{2,30}?)\s*(?::|—|-)\s*(.+)$/s)
+    if (match) {
+      const speakerName = match[1].trim().toLowerCase()
+      const speech = match[2].trim()
+      const foundNpc = npcs.find(
+        (n) =>
+          (n.name && (n.name.toLowerCase() === speakerName || speakerName.includes(n.name.toLowerCase()))) ||
+          (n.nickname && (n.nickname.toLowerCase() === speakerName || speakerName.includes(n.nickname.toLowerCase())))
+      )
+      if (foundNpc) {
+        beats.push({
+          type: 'dialogue',
+          character_id: foundNpc.id,
+          text: speech.slice(0, 2000),
+          expression: null,
+        })
+        continue
+      }
+    }
+    beats.push({
+      type: 'narration',
+      character_id: null,
+      text: para.slice(0, 2000),
+      expression: null,
+    })
+  }
+
+  return beats
+}
+
+export function parseJson<T = any>(text: string, fallbackNpcs?: { id: string; name?: string; nickname?: string }[]): T {
+  const cleaned = cleanRawOutput(text).replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
   try {
     return JSON.parse(cleaned)
   } catch {
     const start = cleaned.indexOf('{')
     const end = cleaned.lastIndexOf('}')
     if (start >= 0 && end > start) {
-      try { return JSON.parse(cleaned.slice(start, end + 1)) } catch { /* cai no erro abaixo */ }
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1))
+      } catch {
+        /* cai no fallback */
+      }
     }
-    throw new HttpError(502, 'ai_bad_format', 'O narrador respondeu de forma inesperada. Tente novamente.')
+    if (fallbackNpcs && fallbackNpcs.length > 0) {
+      const fallbackBeats = extractBeatsFromRawText(cleaned, fallbackNpcs)
+      if (fallbackBeats.length > 0) {
+        return {
+          beats: fallbackBeats,
+          state_updates: {},
+          memories: [],
+          relationship_updates: [],
+        } as unknown as T
+      }
+    }
+    throw new HttpError(
+      502,
+      'ai_bad_format',
+      `O narrador respondeu fora do formato esperado: "${cleaned.slice(0, 160)}..."`
+    )
   }
 }
 
@@ -71,8 +136,10 @@ export function selectRelevantNpcs<T extends NpcLike>(
 // ------------------------------------------------------------------ validação da resposta do Gemini
 export interface ValidationContext {
   npcIds: Set<string>
+  npcList?: { id: string; name?: string; nickname?: string }[]
   scenarioIds: Set<string>
   currentScenarioId: string | null
+  rawAiText?: string
 }
 export interface ValidatedTurn {
   beats: { type: 'narration' | 'dialogue'; character_id: string | null; text: string; expression: string | null }[]
@@ -84,30 +151,77 @@ export interface ValidatedTurn {
 }
 
 /**
- * Aceita SOMENTE o que conhecemos. Campos como story_id/user_id/SQL são ignorados por construção
- * (nunca são lidos). IDs desconhecidos são descartados. Sem nenhum beat válido → erro (nada é gravado).
+ * Aceita SOMENTE o que conhecemos. Campos como story_id/user_id/SQL são ignorados por construção.
+ * Mapeia nomes de personagens para seus UUIDs de forma inteligente.
  */
 export function validateAiResponse(ai: any, ctx: ValidationContext): ValidatedTurn {
   if (!ai || typeof ai !== 'object' || Array.isArray(ai)) {
     throw new HttpError(502, 'ai_bad_format', 'O narrador respondeu de forma inesperada. Tente novamente.')
   }
 
+  const npcs = ctx.npcList || []
   const beats: ValidatedTurn['beats'] = []
-  for (const b of Array.isArray(ai.beats) ? ai.beats.slice(0, MAX_BEATS) : []) {
-    const text = s(b?.text, 2000)
+
+  let candidateBeats = Array.isArray(ai.beats) ? ai.beats : []
+  if (candidateBeats.length === 0 && (ai.text || ai.response || ai.narrative || ai.content || ai.dialogue)) {
+    const singleText = s(ai.text || ai.response || ai.narrative || ai.content || ai.dialogue, 2000)
+    if (singleText) {
+      candidateBeats = [{ type: 'narration', text: singleText }]
+    }
+  }
+
+  for (const b of candidateBeats.slice(0, MAX_BEATS)) {
+    const text = s(b?.text || b?.content || b?.dialogue || b?.fala, 2000)
     if (!text) continue
-    if (b?.type === 'dialogue') {
-      // Fala de quem não é NPC desta história (ex.: protagonista ou id inventado) é DESCARTADA.
-      if (!ctx.npcIds.has(b.character_id)) continue
-      beats.push({
-        type: 'dialogue', character_id: b.character_id, text,
-        expression: (EXPRESSIONS as readonly string[]).includes(b.expression) ? b.expression : null,
-      })
+
+    const isDialogue = b?.type === 'dialogue' || !!b?.character_id || !!b?.character || !!b?.speaker
+    if (isDialogue) {
+      let charId: string | null = null
+      const rawCharId = s(b?.character_id || b?.character || b?.speaker || b?.name, 100)
+
+      if (rawCharId && ctx.npcIds.has(rawCharId)) {
+        charId = rawCharId
+      } else if (rawCharId && npcs.length > 0) {
+        const lower = rawCharId.toLowerCase()
+        const matched = npcs.find(
+          (n) =>
+            (n.name && (n.name.toLowerCase() === lower || lower.includes(n.name.toLowerCase()) || n.name.toLowerCase().includes(lower))) ||
+            (n.nickname && (n.nickname.toLowerCase() === lower || lower.includes(n.nickname.toLowerCase())))
+        )
+        if (matched) charId = matched.id
+      }
+
+      if (!charId && npcs.length > 0) {
+        charId = npcs[0].id
+      }
+
+      if (charId && ctx.npcIds.has(charId)) {
+        beats.push({
+          type: 'dialogue',
+          character_id: charId,
+          text,
+          expression: (EXPRESSIONS as readonly string[]).includes(b?.expression) ? b.expression : null,
+        })
+      } else {
+        beats.push({ type: 'narration', character_id: null, text, expression: null })
+      }
     } else {
       beats.push({ type: 'narration', character_id: null, text, expression: null })
     }
   }
-  if (beats.length === 0) throw new HttpError(502, 'ai_empty', 'O narrador não respondeu. Tente reformular sua ação.')
+
+  if (beats.length === 0 && ctx.rawAiText) {
+    const fallback = extractBeatsFromRawText(ctx.rawAiText, npcs)
+    beats.push(...fallback)
+  }
+
+  if (beats.length === 0) {
+    throw new HttpError(
+      502,
+      'ai_empty',
+      `O narrador gerou 0 falas válidas. Conteúdo bruto da IA: ${JSON.stringify(ai).slice(0, 200)}`
+    )
+  }
 
   const sid = ai.current_scenario_id
   const newScenarioId = typeof sid === 'string' && ctx.scenarioIds.has(sid) && sid !== ctx.currentScenarioId ? sid : null

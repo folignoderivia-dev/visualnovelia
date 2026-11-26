@@ -30,21 +30,35 @@ async function invoke<T>(name: string, body: Record<string, unknown>): Promise<T
 
   if (error) {
     const ctx = (error as { context?: Response }).context
-    if (ctx && typeof ctx.json === 'function') {
-      try {
-        const payload = await ctx.json()
-        if (payload?.error?.message) throw new AppError(payload.error.message, payload.error.code)
-      } catch (e) {
-        if (e instanceof AppError) throw e
+    if (ctx) {
+      if (typeof ctx.json === 'function') {
+        try {
+          const payload = await ctx.json()
+          if (payload?.error?.message) {
+            throw new AppError(payload.error.message, payload.error.code)
+          }
+        } catch (e) {
+          if (e instanceof AppError) throw e
+        }
+      }
+      if (typeof ctx.text === 'function') {
+        try {
+          const rawText = await ctx.text()
+          if (rawText) {
+            throw new AppError(`Erro do servidor (${ctx.status || ''}): ${rawText.slice(0, 300)}`, 'http_error')
+          }
+        } catch (e) {
+          if (e instanceof AppError) throw e
+        }
       }
     }
     if (error.name === 'FunctionsFetchError') {
       throw new AppError(
-        'Não foi possível conectar ao servidor de IA. Verifique sua conexão e se a função foi publicada.',
+        `Não foi possível conectar ao servidor de IA (FunctionsFetchError). Verifique o Cloudflare Tunnel e se a Edge Function está disponível.`,
         'network'
       )
     }
-    throw new AppError('Não foi possível falar com a IA. Tente novamente.')
+    throw new AppError(`Falha na IA: ${error.message || String(error)}`)
   }
   if (data?.error) throw new AppError(data.error.message, data.error.code)
   return data as T

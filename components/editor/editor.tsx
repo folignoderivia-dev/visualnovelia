@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, ArrowRight, BookOpen, Check, ChevronRight, Compass, Play, Plus, Save,
-  Sparkles, Trash2, UserRound, UsersRound, WandSparkles, Upload, Download,
+  Sparkles, Trash2, UserRound, UsersRound, WandSparkles, Upload, Download, ImagePlus, X,
 } from 'lucide-react'
 import type { Character, MasterSettings, PlayerCharacter, Scenario, Story, StoryBundle, World } from '@/lib/types'
 import * as svc from '@/lib/story/service'
@@ -13,8 +13,21 @@ import { removeImage, uploadImage } from '@/lib/story/storage'
 import { friendlyError } from '@/lib/errors'
 import { ChipPicker, Field, ImageUpload, VoiceField } from '@/components/ui/form'
 import { useToast } from '@/components/ui/toast'
+import { CANON_PRESETS, type CanonPreset } from '@/lib/characters/canon-presets'
 
 export type SaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'error'
+
+export const CHARACTER_POSES = [
+  { key: 'neutral', label: 'Neutra (Retrato)', desc: 'Postura padrão / neutra', promptSuffix: 'neutral expression, looking at viewer, masterpiece, best quality, 8k' },
+  { key: 'happy', label: 'Feliz / Sorrindo', desc: 'Sorriso radiante e alegre', promptSuffix: 'happy, bright smile, cheerful, blushing lightly, masterpiece, 8k' },
+  { key: 'angry', label: 'Brava / Tsundere', desc: 'Bico emburrado, olhar irritado', promptSuffix: 'angry, pouting, annoyed expression, furrowed brows, tsundere glare, masterpiece, 8k' },
+  { key: 'ashamed', label: 'Envergonhada / Tímida', desc: 'Corada intensamente, olhar tímido', promptSuffix: 'ashamed, deeply blushing, flustered, shy embarrassed expression, looking away, masterpiece, 8k' },
+  { key: 'intimate', label: 'Íntima / Sedutora', desc: 'Olhar de desejo, quarto/banheiro', promptSuffix: 'intimate, romantic atmosphere, passionate gaze, seductive, soft lighting, close up, masterpiece, 8k' },
+  { key: 'foto_casual', label: 'Foto Casual (Celular)', desc: 'Selfie informal ou roupa cotidiana', promptSuffix: 'casual outfit, holding smartphone, taking selfie photo, relaxed pose, candid, masterpiece, 8k' },
+  { key: 'foto_sensual', label: 'Foto Sensual (Provocante)', desc: 'Lingerie ou pose provocante', promptSuffix: 'sensual suggestive pose, seductive bedroom eyes, revealing outfit or lingerie, masterpiece, 8k' },
+  { key: 'foto_pe', label: 'Foto Pés / Pernas', desc: 'Foco nos pés e corpo', promptSuffix: 'bare feet focus, beautiful legs and feet, aesthetic pose, detailed, masterpiece, 8k' },
+  { key: 'foto_18', label: 'Foto +18 / Explícita', desc: 'Sensual explícito, erótico, sem censura', promptSuffix: 'nsfw, explicit erotic, sultry sensual, uncensored, sultry pose, erotic atmosphere, masterpiece, 8k' },
+] as const
 
 const steps = [
   { number: '01', label: 'História', icon: BookOpen },
@@ -41,6 +54,9 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
   const [aiTheme, setAiTheme] = useState('')
   const [aiLoading, setAiLoading] = useState(false)
   const [sdLoading, setSdLoading] = useState(false)
+  const [canonModalOpen, setCanonModalOpen] = useState(false)
+  const [canonWorkFilter, setCanonWorkFilter] = useState('Todas')
+  const [generatingPoseKey, setGeneratingPoseKey] = useState<string | null>(null)
 
   const ref = useRef<StoryBundle | null>(null)
   const dirty = useRef(new Set<Section>())
@@ -140,6 +156,53 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
     await flush()
     removeImage('player-assets', old).catch(() => {})
   }
+  async function uploadPlayerExpr(expr: string, file: File) {
+    try {
+      const { url, path } = await uploadImage({ bucket: 'player-assets', userId: story.user_id, storyId, file, maxSide: 1200 })
+      const nextExpressions = { ...(player.expressions || {}), [expr]: url }
+      const up = {
+        ...player,
+        expressions: nextExpressions,
+        ...(expr === 'neutral' || !player.image_url ? { image_url: url, image_path: path } : {}),
+      }
+      setPlayer(up)
+      await flush()
+      notify(`Expressão "${expr}" do protagonista atualizada!`, 'ok')
+    } catch (err) {
+      notify(friendlyError(err, 'Erro ao enviar foto de expressão do protagonista.'), 'error')
+    }
+  }
+  async function generatePlayerExprSd(exprKey: string, exprLabel: string, promptSuffix: string) {
+    const pName = player.name || 'protagonista'
+    const pAppearance = player.appearance || 'anime style, handsome'
+    const defaultPrompt = `${pName}, ${pAppearance}, ${promptSuffix}`
+    const promptText = window.prompt(
+      `Prompt para gerar pose "${exprLabel}" do seu protagonista no Stable Diffusion:`,
+      defaultPrompt
+    )
+    if (!promptText || !promptText.trim()) return
+
+    setSdLoading(true)
+    setGeneratingPoseKey(`player:${exprKey}`)
+    notify(`Gerando pose "${exprLabel}" do protagonista...`, 'ok')
+    try {
+      const b64 = await generateTxt2Img({ prompt: promptText.trim() })
+      const nextExpressions = { ...(player.expressions || {}), [exprKey]: b64 }
+      const up = {
+        ...player,
+        expressions: nextExpressions,
+        ...(exprKey === 'neutral' || !player.image_url ? { image_url: b64 } : {}),
+      }
+      setPlayer(up)
+      await flush()
+      notify(`Pose "${exprLabel}" do protagonista gerada com sucesso!`, 'ok')
+    } catch (err: any) {
+      notify(friendlyError(err, 'Erro ao gerar imagem no Stable Diffusion.'), 'error')
+    } finally {
+      setSdLoading(false)
+      setGeneratingPoseKey(null)
+    }
+  }
 
   async function newCharacter() {
     try { const c = await svc.createCharacter(storyId); update((b) => ({ ...b, characters: [...b.characters, c] }), 'story'); setEditing(c) }
@@ -150,6 +213,13 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
     setSavingChar(true)
     try {
       await svc.saveCharacter(editing)
+      if (editing.expressions) {
+        for (const [exprType, imgUrl] of Object.entries(editing.expressions)) {
+          if (imgUrl) {
+            await svc.saveExpression(editing.id, exprType, imgUrl, '')
+          }
+        }
+      }
       update((b) => ({ ...b, characters: b.characters.map((c) => c.id === editing.id ? editing : c) }), 'story')
       setEditing(null); notify('Personagem salvo.')
     } catch (e) { notify(friendlyError(e, 'Não foi possível salvar o personagem.'), 'error') } finally { setSavingChar(false) }
@@ -166,6 +236,88 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
     const { url, path } = await uploadImage({ bucket: 'character-assets', userId: story.user_id, storyId, file, maxSide: 1200 })
     removeImage('character-assets', editing.image_path).catch(() => {})
     setEditing({ ...editing, image_url: url, image_path: path })
+  }
+  async function uploadCharExpr(expr: string, file: File) {
+    if (!editing) return
+    try {
+      const { url, path } = await uploadImage({ bucket: 'character-assets', userId: story.user_id, storyId, file, maxSide: 1200 })
+      await svc.saveExpression(editing.id, expr, url, path)
+      const nextExpressions = { ...(editing.expressions || {}), [expr]: url }
+      const up = {
+        ...editing,
+        expressions: nextExpressions,
+        ...(expr === 'neutral' || !editing.image_url ? { image_url: url, image_path: path } : {}),
+      }
+      setEditing(up)
+      update((b) => ({ ...b, characters: b.characters.map((c) => (c.id === editing.id ? up : c)) }), 'story')
+      notify(`Expressão "${expr}" atualizada com sucesso!`, 'ok')
+    } catch (err) {
+      notify(friendlyError(err, 'Erro ao enviar imagem de expressão.'), 'error')
+    }
+  }
+  async function generateCharExprSd(exprKey: string, exprLabel: string, promptSuffix: string) {
+    if (!editing) return
+    const charName = editing.name || 'personagem'
+    const charAppearance = editing.appearance || 'anime style, beautiful'
+    const defaultPrompt = `${charName}, ${charAppearance}, ${promptSuffix}`
+    const promptText = window.prompt(
+      `Prompt para gerar a pose "${exprLabel}" de ${charName} no Stable Diffusion (Hassaku XL):`,
+      defaultPrompt
+    )
+    if (!promptText || !promptText.trim()) return
+
+    setSdLoading(true)
+    setGeneratingPoseKey(exprKey)
+    notify(`Gerando pose "${exprLabel}" no Stable Diffusion... Aguarde.`, 'ok')
+    try {
+      const b64 = await generateTxt2Img({ prompt: promptText.trim() })
+      await svc.saveExpression(editing.id, exprKey, b64, '')
+      const nextExpressions = { ...(editing.expressions || {}), [exprKey]: b64 }
+      const up = {
+        ...editing,
+        expressions: nextExpressions,
+        ...(exprKey === 'neutral' || !editing.image_url ? { image_url: b64 } : {}),
+      }
+      setEditing(up)
+      update((b) => ({ ...b, characters: b.characters.map((c) => (c.id === editing.id ? up : c)) }), 'story')
+      notify(`Pose "${exprLabel}" gerada com sucesso!`, 'ok')
+    } catch (err: any) {
+      notify(friendlyError(err, 'Erro ao gerar pose no Stable Diffusion.'), 'error')
+    } finally {
+      setSdLoading(false)
+      setGeneratingPoseKey(null)
+    }
+  }
+  async function addCanonCharacter(preset: CanonPreset) {
+    try {
+      const c = await svc.createCharacter(storyId)
+      const populated: Character = {
+        ...c,
+        name: preset.name,
+        nickname: preset.nickname,
+        age: preset.age,
+        appearance: preset.appearance,
+        personality: preset.personality,
+        history: preset.history,
+        goals: preset.goals,
+        fears: preset.fears,
+        secrets: preset.secrets,
+        speech_style: preset.speech_style,
+        relationship_to_protagonist: preset.relationship_to_protagonist,
+        likes: preset.likes,
+        dislikes: preset.dislikes,
+        irritates: preset.irritates,
+        hurts: preset.hurts,
+        extra_information: preset.extra_information,
+      }
+      await svc.saveCharacter(populated)
+      update((b) => ({ ...b, characters: [...b.characters, populated] }), 'story')
+      setEditing(populated)
+      setCanonModalOpen(false)
+      notify(`Personagem canônica "${preset.name}" adicionada ao elenco!`, 'ok')
+    } catch (err) {
+      notify(friendlyError(err, 'Erro ao adicionar personagem canônica.'), 'error')
+    }
   }
 
   const missing: string[] = []
@@ -438,6 +590,102 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
               <div className="two-col"><Field label="Gosta de" placeholder="O que essa pessoa gosta." multiline rows={2} value={editing.likes || ''} onChange={ch('likes')} /><Field label="Não gosta de" placeholder="O que essa pessoa não gosta." multiline rows={2} value={editing.dislikes || ''} onChange={ch('dislikes')} /></div>
               <div className="two-col"><Field label="Se irrita ao máximo com" placeholder="O que tira essa pessoa do sério." multiline rows={2} value={editing.irritates || ''} onChange={ch('irritates')} /><Field label="Se magoa com" placeholder="O que machuca essa pessoa." multiline rows={2} value={editing.hurts || ''} onChange={ch('hurts')} /></div>
               <Field label="Informações extras" placeholder="Qualquer outra coisa importante." multiline rows={3} value={editing.extra_information} onChange={ch('extra_information')} />
+
+              {/* Studio de Poses e Expressões com Stable Diffusion */}
+              <div style={{ margin: '16px 0', padding: '16px', background: 'rgba(255,255,255,0.03)', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.1)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+                  <div>
+                    <h4 style={{ margin: 0, fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px', color: '#e5b869' }}>
+                      <Sparkles size={16} /> Poses e Expressões para Diferentes Situações
+                    </h4>
+                    <p style={{ margin: '4px 0 0 0', fontSize: '11px', color: '#aaa', lineHeight: 1.4 }}>
+                      Gere imagens personalizadas com o modelo local (Hassaku XL) ou faça upload de fotos para cada situação da visual novel (+18, íntima, casual, etc.).
+                    </p>
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '12px' }}>
+                  {CHARACTER_POSES.map((pose) => {
+                    const img = editing.expressions?.[pose.key] || (pose.key === 'neutral' ? editing.image_url : null)
+                    const isGenerating = sdLoading && generatingPoseKey === pose.key
+                    return (
+                      <div
+                        key={pose.key}
+                        style={{
+                          background: 'rgba(0,0,0,0.3)',
+                          border: img ? '1px solid rgba(229, 184, 105, 0.4)' : '1px solid rgba(255,255,255,0.08)',
+                          borderRadius: '8px',
+                          padding: '10px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: '6px',
+                          textAlign: 'center',
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: '90px',
+                            height: '90px',
+                            borderRadius: '6px',
+                            overflow: 'hidden',
+                            background: '#151515',
+                            position: 'relative',
+                            border: '1px solid rgba(255,255,255,0.12)',
+                          }}
+                        >
+                          {img ? (
+                            /* eslint-disable-next-line @next/next/no-img-element */
+                            <img src={img} alt={pose.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                          ) : (
+                            <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#666', fontSize: '10px' }}>
+                              <UsersRound size={22} style={{ opacity: 0.35, marginBottom: '4px' }} />
+                              <span>Sem foto</span>
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '11px', fontWeight: 'bold', color: '#eee', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
+                          {pose.label}
+                        </div>
+                        <div style={{ fontSize: '9px', color: '#888', height: '24px', overflow: 'hidden', lineHeight: 1.2 }}>
+                          {pose.desc}
+                        </div>
+                        <div style={{ display: 'flex', gap: '4px', width: '100%', marginTop: '4px' }}>
+                          <button
+                            type="button"
+                            className="outline-button light"
+                            style={{ flex: 1, padding: '4px 6px', fontSize: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                            disabled={sdLoading}
+                            title={`Gerar pose "${pose.label}" no Stable Diffusion`}
+                            onClick={() => generateCharExprSd(pose.key, pose.label, pose.promptSuffix)}
+                          >
+                            <Sparkles size={11} className={isGenerating ? 'pulse' : ''} />
+                            <span>{isGenerating ? 'Gerando...' : 'Gerar'}</span>
+                          </button>
+                          <label
+                            className="outline-button light"
+                            style={{ cursor: 'pointer', padding: '4px 8px', fontSize: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                            title="Upload de foto para esta pose"
+                          >
+                            <Upload size={11} />
+                            <input
+                              type="file"
+                              accept="image/*"
+                              style={{ display: 'none' }}
+                              onChange={async (e) => {
+                                const file = e.target.files?.[0]
+                                e.target.value = ''
+                                if (file) await uploadCharExpr(pose.key, file)
+                              }}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+
               <div className="editor-footer char-footer"><button className="ghost-button" onClick={() => setEditing(null)}><ArrowLeft /> Cancelar</button><button className="ghost-button danger" onClick={() => removeChar(editing)}><Trash2 /> Excluir</button><button className="primary-button" disabled={savingChar} onClick={saveChar}><Save /> {savingChar ? 'Salvando…' : 'Salvar personagem'}</button></div>
             </div>
           ) : (
@@ -450,6 +698,15 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
                 </button>))}</div>}
               <div className="empty-character" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'center' }}>
                 <button className="primary-button" onClick={newCharacter}><Plus /> Novo personagem</button>
+                <button
+                  type="button"
+                  className="outline-button light"
+                  style={{ borderColor: '#e5b869', color: '#e5b869', display: 'flex', alignItems: 'center', gap: '6px' }}
+                  onClick={() => setCanonModalOpen(true)}
+                  title="Adicionar personagem canônica de anime com personalidade autêntica e faceta +18"
+                >
+                  <Sparkles size={14} /> + Personagem Canônica (+18)
+                </button>
                 <button
                   className="soft-button"
                   onClick={() => {
@@ -568,6 +825,101 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
             <Field label="Se irrita ao máximo com" placeholder="O que te tira do sério?" multiline rows={2} value={player.irritates || ''} onChange={(v) => setPlayer({ irritates: v })} />
             <Field label="Se magoa com" placeholder="O que te machuca?" multiline rows={2} value={player.hurts || ''} onChange={(v) => setPlayer({ hurts: v })} />
             <Field label="Informações extras" placeholder="Mais alguma coisa sobre você?" multiline rows={2} value={player.extra_information} onChange={(v) => setPlayer({ extra_information: v })} />
+
+            {/* Studio de Poses e Expressões do Protagonista */}
+            <div style={{ margin: '16px 0', padding: '16px', background: 'rgba(255,255,255,0.03)', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.1)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+                <div>
+                  <h4 style={{ margin: 0, fontSize: '14px', display: 'flex', alignItems: 'center', gap: '6px', color: '#e5b869' }}>
+                    <Sparkles size={16} /> Suas Poses e Fotos para Situações da Campanha
+                  </h4>
+                  <p style={{ margin: '4px 0 0 0', fontSize: '11px', color: '#aaa', lineHeight: 1.4 }}>
+                    Gere fotos suas para diferentes situações da história (casual, íntima, sensual, +18) com o Stable Diffusion ou envie fotos suas.
+                  </p>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '12px' }}>
+                {CHARACTER_POSES.map((pose) => {
+                  const img = player.expressions?.[pose.key] || (pose.key === 'neutral' ? player.image_url : null)
+                  const isGenerating = sdLoading && generatingPoseKey === `player:${pose.key}`
+                  return (
+                    <div
+                      key={pose.key}
+                      style={{
+                        background: 'rgba(0,0,0,0.3)',
+                        border: img ? '1px solid rgba(229, 184, 105, 0.4)' : '1px solid rgba(255,255,255,0.08)',
+                        borderRadius: '8px',
+                        padding: '10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '6px',
+                        textAlign: 'center',
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: '90px',
+                          height: '90px',
+                          borderRadius: '6px',
+                          overflow: 'hidden',
+                          background: '#151515',
+                          position: 'relative',
+                          border: '1px solid rgba(255,255,255,0.12)',
+                        }}
+                      >
+                        {img ? (
+                          /* eslint-disable-next-line @next/next/no-img-element */
+                          <img src={img} alt={pose.label} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        ) : (
+                          <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#666', fontSize: '10px' }}>
+                            <UserRound size={22} style={{ opacity: 0.35, marginBottom: '4px' }} />
+                            <span>Sem foto</span>
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ fontSize: '11px', fontWeight: 'bold', color: '#eee', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
+                        {pose.label}
+                      </div>
+                      <div style={{ fontSize: '9px', color: '#888', height: '24px', overflow: 'hidden', lineHeight: 1.2 }}>
+                        {pose.desc}
+                      </div>
+                      <div style={{ display: 'flex', gap: '4px', width: '100%', marginTop: '4px' }}>
+                        <button
+                          type="button"
+                          className="outline-button light"
+                          style={{ flex: 1, padding: '4px 6px', fontSize: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}
+                          disabled={sdLoading}
+                          title={`Gerar pose "${pose.label}" no Stable Diffusion`}
+                          onClick={() => generatePlayerExprSd(pose.key, pose.label, pose.promptSuffix)}
+                        >
+                          <Sparkles size={11} className={isGenerating ? 'pulse' : ''} />
+                          <span>{isGenerating ? 'Gerando...' : 'Gerar'}</span>
+                        </button>
+                        <label
+                          className="outline-button light"
+                          style={{ cursor: 'pointer', padding: '4px 8px', fontSize: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                          title="Upload de foto para esta pose"
+                        >
+                          <Upload size={11} />
+                          <input
+                            type="file"
+                            accept="image/*"
+                            style={{ display: 'none' }}
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0]
+                              e.target.value = ''
+                              if (file) await uploadPlayerExpr(pose.key, file)
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
           </div></>}
 
         {step === 5 && <>
@@ -613,6 +965,112 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
 
         <div className="editor-footer"><button className="ghost-button" disabled={step === 0} onClick={() => goStep(Math.max(0, step - 1))}><ArrowLeft /> Anterior</button>{step < 5 && <button className="primary-button" onClick={() => goStep(Math.min(5, step + 1))}>Próxima etapa <ArrowRight /></button>}</div>
       </div><aside className="editor-aside"><div className="aside-card"><span className="eyebrow">SUA CRIAÇÃO</span><div className="aside-title"><div className="tiny-mark">A</div><div><strong>{storyTitle}</strong><span>Rascunho</span></div></div><div className="aside-progress"><div><span>Progresso</span><strong>{progress}%</strong></div><div className="progress-track"><i style={{ width: `${progress}%` }} /></div></div><div className="aside-list">{steps.map((item, index) => <button key={item.label} onClick={() => goStep(index)} className={index === step ? 'active' : ''}><span>{index < step ? <Check /> : item.number}</span>{item.label}<ChevronRight /></button>)}</div></div><div className="aside-tip"><Sparkles /><div><strong>Construa sem limites</strong><p>Não existe uma forma certa de contar uma história. Comece onde sua imaginação levar.</p></div></div></aside></div>
+
+      {canonModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.85)',
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+            backdropFilter: 'blur(4px)',
+          }}
+          onClick={() => setCanonModalOpen(false)}
+        >
+          <div
+            style={{
+              background: '#18181b',
+              border: '1px solid rgba(229, 184, 105, 0.4)',
+              borderRadius: '12px',
+              maxWidth: '850px',
+              width: '100%',
+              maxHeight: '90vh',
+              overflow: 'hidden',
+              display: 'flex',
+              flexDirection: 'column',
+              boxShadow: '0 20px 40px rgba(0,0,0,0.8)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid rgba(255,255,255,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '18px', color: '#e5b869', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Sparkles size={18} /> Catálogo de Personagens Canônicas (+18 / NSFW)
+                </h3>
+                <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#aaa' }}>
+                  Personalidades 100% autênticas com fetiches e ecchi condizentes, prontas para gerar poses no Stable Diffusion.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => setCanonModalOpen(false)}
+                style={{ padding: '4px 8px' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {/* Filtro por Obra */}
+            <div style={{ padding: '10px 20px', borderBottom: '1px solid rgba(255,255,255,0.06)', display: 'flex', gap: '8px', overflowX: 'auto', background: 'rgba(0,0,0,0.2)' }}>
+              {['Todas', ...Array.from(new Set(CANON_PRESETS.map((p) => p.work)))].map((work) => (
+                <button
+                  key={work}
+                  type="button"
+                  className={canonWorkFilter === work ? 'primary-button' : 'outline-button light'}
+                  style={{ fontSize: '11px', padding: '4px 10px', whiteSpace: 'nowrap', borderRadius: '16px' }}
+                  onClick={() => setCanonWorkFilter(work)}
+                >
+                  {work}
+                </button>
+              ))}
+            </div>
+
+            {/* Lista de personagens */}
+            <div style={{ padding: '16px 20px', overflowY: 'auto', flex: 1, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '12px' }}>
+              {CANON_PRESETS.filter((p) => canonWorkFilter === 'Todas' || p.work === canonWorkFilter).map((preset) => (
+                <div
+                  key={preset.name}
+                  style={{
+                    background: 'rgba(255,255,255,0.03)',
+                    border: '1px solid rgba(255,255,255,0.1)',
+                    borderRadius: '8px',
+                    padding: '12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    transition: 'all 0.2s',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#fff' }}>{preset.name}</div>
+                    <div style={{ fontSize: '10px', color: '#e5b869', marginBottom: '6px' }}>{preset.work}</div>
+                    <div style={{ fontSize: '11px', color: '#bbb', lineHeight: 1.3, marginBottom: '6px', maxHeight: '48px', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {preset.personality}
+                    </div>
+                    <div style={{ fontSize: '10px', color: '#ff8a8a', fontStyle: 'italic', background: 'rgba(255,100,100,0.08)', padding: '4px 6px', borderRadius: '4px' }}>
+                      🔞 {preset.secrets.slice(0, 90)}...
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="primary-button"
+                    style={{ fontSize: '11px', padding: '6px 12px', width: '100%', marginTop: '6px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    onClick={() => addCanonCharacter(preset)}
+                  >
+                    <Plus size={13} /> Adicionar ao Elenco
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   )
 }

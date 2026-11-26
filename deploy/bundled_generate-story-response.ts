@@ -18,8 +18,46 @@ var RECENT_MESSAGES = 12;
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var isUuid = (v) => typeof v === "string" && UUID_RE.test(v);
 var s = (v, max = 600) => typeof v === "string" ? v.trim().slice(0, max) : "";
-function parseJson(text) {
-  const cleaned = (text ?? "").trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+function cleanRawOutput(text) {
+  if (!text) return "";
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+function extractBeatsFromRawText(rawText, npcs = []) {
+  const cleaned = cleanRawOutput(rawText).replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+  if (!cleaned) return [];
+  const paragraphs = cleaned.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  const beats = [];
+  for (const para of paragraphs.slice(0, MAX_BEATS)) {
+    const match = para.match(/^[-*]?\s*([A-Za-zÀ-ÿ0-9\s]{2,30}?)\s*(?::|—|-)\s*(.+)$/s);
+    if (match) {
+      const speakerName = match[1].trim().toLowerCase();
+      const speech = match[2].trim();
+      const foundNpc = npcs.find(
+        (n) =>
+          (n.name && (n.name.toLowerCase() === speakerName || speakerName.includes(n.name.toLowerCase()))) ||
+          (n.nickname && (n.nickname.toLowerCase() === speakerName || speakerName.includes(n.nickname.toLowerCase())))
+      );
+      if (foundNpc) {
+        beats.push({
+          type: "dialogue",
+          character_id: foundNpc.id,
+          text: speech.slice(0, 2e3),
+          expression: null
+        });
+        continue;
+      }
+    }
+    beats.push({
+      type: "narration",
+      character_id: null,
+      text: para.slice(0, 2e3),
+      expression: null
+    });
+  }
+  return beats;
+}
+function parseJson(text, fallbackNpcs) {
+  const cleaned = cleanRawOutput(text).replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
   try {
     return JSON.parse(cleaned);
   } catch {
@@ -31,7 +69,18 @@ function parseJson(text) {
       } catch {
       }
     }
-    throw new HttpError(502, "ai_bad_format", "O narrador respondeu de forma inesperada. Tente novamente.");
+    if (fallbackNpcs && fallbackNpcs.length > 0) {
+      const fallbackBeats = extractBeatsFromRawText(cleaned, fallbackNpcs);
+      if (fallbackBeats.length > 0) {
+        return {
+          beats: fallbackBeats,
+          state_updates: {},
+          memories: [],
+          relationship_updates: []
+        };
+      }
+    }
+    throw new HttpError(502, "ai_bad_format", `O narrador respondeu fora do formato esperado: "${cleaned.slice(0, 160)}..."`);
   }
 }
 function checkOwnership(story, userId) {
@@ -43,23 +92,55 @@ function validateAiResponse(ai, ctx) {
   if (!ai || typeof ai !== "object" || Array.isArray(ai)) {
     throw new HttpError(502, "ai_bad_format", "O narrador respondeu de forma inesperada. Tente novamente.");
   }
+  const npcs = ctx.npcList || [];
   const beats = [];
-  for (const b of Array.isArray(ai.beats) ? ai.beats.slice(0, MAX_BEATS) : []) {
-    const text = s(b?.text, 2e3);
+  let candidateBeats = Array.isArray(ai.beats) ? ai.beats : [];
+  if (candidateBeats.length === 0 && (ai.text || ai.response || ai.narrative || ai.content || ai.dialogue)) {
+    const singleText = s(ai.text || ai.response || ai.narrative || ai.content || ai.dialogue, 2e3);
+    if (singleText) {
+      candidateBeats = [{ type: "narration", text: singleText }];
+    }
+  }
+  for (const b of candidateBeats.slice(0, MAX_BEATS)) {
+    const text = s(b?.text || b?.content || b?.dialogue || b?.fala, 2e3);
     if (!text) continue;
-    if (b?.type === "dialogue") {
-      if (!ctx.npcIds.has(b.character_id)) continue;
-      beats.push({
-        type: "dialogue",
-        character_id: b.character_id,
-        text,
-        expression: EXPRESSIONS.includes(b.expression) ? b.expression : null
-      });
+    const isDialogue = b?.type === "dialogue" || !!b?.character_id || !!b?.character || !!b?.speaker;
+    if (isDialogue) {
+      let charId = null;
+      const rawCharId = s(b?.character_id || b?.character || b?.speaker || b?.name, 100);
+      if (rawCharId && ctx.npcIds.has(rawCharId)) {
+        charId = rawCharId;
+      } else if (rawCharId && npcs.length > 0) {
+        const lower = rawCharId.toLowerCase();
+        const matched = npcs.find(
+          (n) =>
+            (n.name && (n.name.toLowerCase() === lower || lower.includes(n.name.toLowerCase()) || n.name.toLowerCase().includes(lower))) ||
+            (n.nickname && (n.nickname.toLowerCase() === lower || lower.includes(n.nickname.toLowerCase())))
+        );
+        if (matched) charId = matched.id;
+      }
+      if (!charId && npcs.length > 0) {
+        charId = npcs[0].id;
+      }
+      if (charId && ctx.npcIds.has(charId)) {
+        beats.push({
+          type: "dialogue",
+          character_id: charId,
+          text,
+          expression: EXPRESSIONS.includes(b?.expression) ? b.expression : null
+        });
+      } else {
+        beats.push({ type: "narration", character_id: null, text, expression: null });
+      }
     } else {
       beats.push({ type: "narration", character_id: null, text, expression: null });
     }
   }
-  if (beats.length === 0) throw new HttpError(502, "ai_empty", "O narrador n\xE3o respondeu. Tente reformular sua a\xE7\xE3o.");
+  if (beats.length === 0 && ctx.rawAiText) {
+    const fallback = extractBeatsFromRawText(ctx.rawAiText, npcs);
+    beats.push(...fallback);
+  }
+  if (beats.length === 0) throw new HttpError(502, "ai_empty", `O narrador gerou 0 falas válidas. Conteúdo bruto da IA: ${JSON.stringify(ai).slice(0, 200)}`);
   const sid = ai.current_scenario_id;
   const newScenarioId = typeof sid === "string" && ctx.scenarioIds.has(sid) && sid !== ctx.currentScenarioId ? sid : null;
   const su = ai.state_updates && typeof ai.state_updates === "object" ? ai.state_updates : {};
@@ -218,9 +299,10 @@ function json(body, status = 200) {
   });
 }
 function errorResponse(err) {
-  if (err instanceof HttpError) return json({ error: { code: err.code, message: err.message } }, err.status);
+  if (err instanceof HttpError) return json({ error: { code: err.code, message: err.message, status: err.status } }, err.status);
+  const msg = err?.message || String(err);
   console.error("[edge-function] erro inesperado:", err);
-  return json({ error: { code: "internal", message: "Algo deu errado do nosso lado. Tente novamente." } }, 500);
+  return json({ error: { code: "internal", message: `Erro no servidor: ${msg}` } }, 500);
 }
 async function authenticate(req) {
   const authHeader = req.headers.get("Authorization");
