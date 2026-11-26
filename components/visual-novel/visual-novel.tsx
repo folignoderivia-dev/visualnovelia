@@ -1512,6 +1512,10 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
                 <ArrowRight size={14} />
               </button>
             </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '10px', color: '#888', marginTop: '4px', padding: '0 8px' }}>
+              <span>💡 Dica: Peça ou interaja com <strong>1 ou 2 personagens por vez</strong> para o narrador responder com máxima riqueza de detalhes.</span>
+              <span style={{ color: input.length > 500 ? '#e5b869' : '#888', fontWeight: 'bold' }}>{input.length} / 2000</span>
+            </div>
           </div>
         </section>
       )}

@@ -427,36 +427,152 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
     }
   }
 
-  const renderAiAssist = (targetStep: number, labelName: string) => (
-    <div className="vn-ai-assist-box">
-      <div className="vn-ai-assist-header">
-        <div className="vn-ai-assist-title">
-          <Sparkles size={16} className="pulse" color="#e5b869" />
-          <span>Preencher {labelName} com IA (LM Studio)</span>
+  async function importBatchFromText(rawText: string) {
+    const lines = rawText
+      .split('\n')
+      .map((l) => l.trim().replace(/^[-*•\d.)\s]+/, '').trim())
+      .filter((l) => l.length > 2 && !l.toLowerCase().startsWith('personalidade') && !l.toLowerCase().startsWith('bem nessa parte'))
+
+    if (lines.length === 0) {
+      notify('Nenhum nome de personagem detectado no texto.', 'error')
+      return
+    }
+
+    setAiLoading(true)
+    notify(`Importando ${lines.length} personagem(ns) em lote com fichas autênticas...`, 'ok')
+    try {
+      const createdChars: Character[] = []
+      for (const line of lines) {
+        const parts = line.split(/[-–—:]/)
+        const rawName = parts[0].trim()
+        const rawWork = parts[1]?.trim() || ''
+
+        const lower = rawName.toLowerCase()
+        const foundPreset = CANON_PRESETS.find(
+          (p) =>
+            p.name.toLowerCase() === lower ||
+            lower.includes(p.name.toLowerCase()) ||
+            p.name.toLowerCase().includes(lower) ||
+            (p.nickname && p.nickname.toLowerCase() === lower)
+        )
+
+        const c = await svc.createCharacter(storyId)
+        let populated: Character
+        if (foundPreset) {
+          populated = {
+            ...c,
+            name: foundPreset.name,
+            nickname: foundPreset.nickname,
+            age: foundPreset.age,
+            appearance: foundPreset.appearance,
+            personality: foundPreset.personality,
+            history: foundPreset.history,
+            goals: foundPreset.goals,
+            fears: foundPreset.fears,
+            secrets: foundPreset.secrets,
+            speech_style: foundPreset.speech_style,
+            relationship_to_protagonist: foundPreset.relationship_to_protagonist,
+            likes: foundPreset.likes,
+            dislikes: foundPreset.dislikes,
+            irritates: foundPreset.irritates,
+            hurts: foundPreset.hurts,
+            extra_information: foundPreset.extra_information,
+          }
+        } else {
+          populated = {
+            ...c,
+            name: rawName,
+            personality: `Personagem autêntica da obra ${rawWork || 'ficção'}, com traços canônicos e facetas ecchi/+18 condizentes.`,
+            appearance: `Anime girl, highly detailed, beautiful, ${rawWork ? `from ${rawWork}` : ''}`,
+            relationship_to_protagonist: 'Curiosa e atraída pelo protagonista, mantendo segredos íntimos.',
+          }
+        }
+        await svc.saveCharacter(populated)
+        createdChars.push(populated)
+      }
+
+      update((b) => ({ ...b, characters: [...b.characters, ...createdChars] }), 'story')
+      setAiTheme('')
+      notify(`${createdChars.length} personagens importados com sucesso com fichas completas (+18)!`, 'ok')
+    } catch (err) {
+      notify(friendlyError(err, 'Erro ao importar personagens em lote.'), 'error')
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  const renderAiAssist = (targetStep: number, labelName: string) => {
+    const isCharStep = targetStep === 3
+    const detectedLines = aiTheme
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 2 && !l.toLowerCase().startsWith('personalidade') && !l.toLowerCase().startsWith('bem nessa parte'))
+
+    return (
+      <div className="vn-ai-assist-box">
+        <div className="vn-ai-assist-header">
+          <div className="vn-ai-assist-title">
+            <Sparkles size={16} className="pulse" color="#e5b869" />
+            <span>Preencher {labelName} com IA (LM Studio)</span>
+          </div>
+          <span className="vn-ai-assist-badge">ETAPA {steps[targetStep].number}</span>
         </div>
-        <span className="vn-ai-assist-badge">ETAPA {steps[targetStep].number}</span>
+        <div className="vn-ai-assist-inputs" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'flex-start' }}>
+            <textarea
+              className="vn-ai-assist-input"
+              style={{ minHeight: isCharStep ? '70px' : '44px', resize: 'vertical', fontFamily: 'inherit', fontSize: '13px', lineHeight: 1.4 }}
+              value={aiTheme}
+              onChange={(e) => setAiTheme(e.target.value)}
+              placeholder={
+                isCharStep
+                  ? "Peça 1 personagem por vez (ex.: Alice Lendrott - O Duque da Morte, ou ZeroTwo - Darling in the franxx...)"
+                  : "Digite o tema (ex.: Hogwarts, Cyberpunk 2077, Castelobruxo, Vampiro...)"
+              }
+            />
+            <button
+              type="button"
+              className="primary-button vn-gold-button vn-ai-generate-btn"
+              style={{ height: 'auto', alignSelf: 'stretch', minWidth: '130px' }}
+              disabled={aiLoading}
+              onClick={() => handleAiAssist(targetStep)}
+            >
+              <Sparkles size={14} />
+              <span>{aiLoading ? 'Criando com IA...' : 'Gerar com IA'}</span>
+            </button>
+          </div>
+
+          {/* Instrução de limite de caracteres e 1 personagem por vez */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', flexWrap: 'wrap', gap: '6px' }}>
+            <span style={{ color: '#e5b869', display: 'flex', alignItems: 'center', gap: '5px' }}>
+              ⚡ <strong>Instrução da IA:</strong> {isCharStep ? 'Peça 1 personagem por vez para gerar ficha profunda sem truncar.' : 'Dica: temas objetivos geram melhores resultados.'} Limite recomendado: até 400 caracteres.
+            </span>
+            <span style={{ color: aiTheme.length > 400 ? '#ff6b6b' : '#888', fontWeight: 'bold' }}>
+              {aiTheme.length} / 400
+            </span>
+          </div>
+
+          {/* Banner inteligente quando detecta múltiplos nomes ou lista */}
+          {isCharStep && detectedLines.length >= 2 && (
+            <div style={{ padding: '10px 12px', background: 'rgba(229, 184, 105, 0.12)', border: '1px solid #e5b869', borderRadius: '6px', fontSize: '11px', color: '#eee', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <div>
+                <strong style={{ color: '#e5b869' }}>📋 Lista de {detectedLines.length} personagens detectada!</strong>
+                <div style={{ color: '#bbb', fontSize: '10px' }}>Para não travar a IA gerando muitas de uma vez, importe todas em lote com fichas canônicas instantâneas (+18):</div>
+              </div>
+              <button
+                type="button"
+                className="primary-button gold"
+                style={{ fontSize: '11px', padding: '6px 14px', background: '#e5b869', color: '#000', fontWeight: 'bold' }}
+                onClick={() => importBatchFromText(aiTheme)}
+              >
+                Importar Todas as {detectedLines.length} em Lote (+18)
+              </button>
+            </div>
+          )}
+        </div>
       </div>
-      <div className="vn-ai-assist-inputs">
-        <input
-          type="text"
-          className="vn-ai-assist-input"
-          value={aiTheme}
-          onChange={(e) => setAiTheme(e.target.value)}
-          placeholder="Digite o tema (ex.: Hogwarts, Cyberpunk 2077, Castelobruxo, Vampiro...)"
-          onKeyDown={(e) => { if (e.key === 'Enter') handleAiAssist(targetStep) }}
-        />
-        <button
-          type="button"
-          className="primary-button vn-gold-button vn-ai-generate-btn"
-          disabled={aiLoading}
-          onClick={() => handleAiAssist(targetStep)}
-        >
-          <Sparkles size={14} />
-          <span>{aiLoading ? 'Criando com IA...' : 'Gerar com IA'}</span>
-        </button>
-      </div>
-    </div>
-  )
+    )
+  }
 
   const ch = (k: keyof Character) => (v: string) => editing && setEditing({ ...editing, [k]: v })
 

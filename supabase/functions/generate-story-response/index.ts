@@ -863,7 +863,7 @@ Deno.serve(async (req) => {
     }
     if (body.mode === 'creation_assist') {
       const step = Number(body.step ?? 0)
-      const theme = s(body.theme, 400) || 'Fantasia Medieval'
+      const theme = s(body.theme, 4000) || 'Fantasia Medieval'
       const existingTitle = s(body.existing_title, 200)
 
       const systemPrompt = 'Você é um diretor criativo e roteirista mestre de RPGs e Visual Novels adultas (+18 / NSFW sem censura). Responda em Português do Brasil com fidelidade canônica absoluta às obras e personagens citadas, incorporando traços ecchi e fetichistas condizentes de forma psicológica e sensorial autêntica.'
