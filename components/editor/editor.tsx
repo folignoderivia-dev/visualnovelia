@@ -8,6 +8,7 @@ import {
 import type { Character, MasterSettings, PlayerCharacter, Scenario, Story, StoryBundle, World } from '@/lib/types'
 import * as svc from '@/lib/story/service'
 import { generateCreationAssist } from '@/lib/gemini/client'
+import { generateTxt2Img } from '@/lib/sd/client'
 import { removeImage, uploadImage } from '@/lib/story/storage'
 import { friendlyError } from '@/lib/errors'
 import { ChipPicker, Field, ImageUpload, VoiceField } from '@/components/ui/form'
@@ -39,6 +40,7 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
   const [savingChar, setSavingChar] = useState(false)
   const [aiTheme, setAiTheme] = useState('')
   const [aiLoading, setAiLoading] = useState(false)
+  const [sdLoading, setSdLoading] = useState(false)
 
   const ref = useRef<StoryBundle | null>(null)
   const dirty = useRef(new Set<Section>())
@@ -187,7 +189,7 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
   async function handleAiAssist(targetStep: number) {
     const query = aiTheme.trim() || story.title.trim() || 'Fantasia Medieval'
     setAiLoading(true)
-    notify(`Consultando Gemini para criar conteúdo sobre "${query}"...`)
+    notify(`Consultando IA (LM Studio) para criar conteúdo sobre "${query}"...`)
     try {
       const { result } = await generateCreationAssist(storyId, targetStep, query, story.title)
       if (!result) throw new Error('Não foi possível obter resposta da IA.')
@@ -278,7 +280,7 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
       <div className="vn-ai-assist-header">
         <div className="vn-ai-assist-title">
           <Sparkles size={16} className="pulse" color="#e5b869" />
-          <span>Preencher {labelName} com IA (Gemini)</span>
+          <span>Preencher {labelName} com IA (LM Studio)</span>
         </div>
         <span className="vn-ai-assist-badge">ETAPA {steps[targetStep].number}</span>
       </div>
@@ -298,7 +300,7 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
           onClick={() => handleAiAssist(targetStep)}
         >
           <Sparkles size={14} />
-          <span>{aiLoading ? 'Criando com Gemini...' : 'Gerar com IA'}</span>
+          <span>{aiLoading ? 'Criando com IA...' : 'Gerar com IA'}</span>
         </button>
       </div>
     </div>
@@ -338,7 +340,32 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
             <Field label="Nome do cenário" placeholder="Ex.: Biblioteca antiga" value={startScenario?.name ?? ''} onChange={(v) => setScenario({ name: v })} />
             <Field label="Descrição do cenário" placeholder="Como é este lugar? (ajuda o narrador)" multiline rows={3} value={startScenario?.description ?? ''} onChange={(v) => setScenario({ description: v })} />
             <ImageUpload url={startScenario?.image_url ?? null} large onFile={uploadScenario} />
-            <div className="upload-actions"><button className="soft-button" disabled><Sparkles /> Gerar com IA <small>em breve</small></button></div>
+            <div className="upload-actions" style={{ display: 'flex', gap: '8px', marginTop: '10px' }}>
+              <button
+                type="button"
+                className="outline-button light"
+                disabled={sdLoading}
+                onClick={async () => {
+                  const defaultPrompt = startScenario?.description || startScenario?.name || world.starting_location || 'fantasy visual novel scenario background, high resolution'
+                  const promptText = window.prompt('Prompt para gerar o cenário no Stable Diffusion (Hassaku XL):', defaultPrompt)
+                  if (!promptText || !promptText.trim()) return
+                  setSdLoading(true)
+                  notify('Gerando imagem no Stable Diffusion (Hassaku XL)... Aguarde alguns instantes.', 'ok')
+                  try {
+                    const b64 = await generateTxt2Img({ prompt: promptText.trim() })
+                    setScenario({ image_url: b64, image_prompt: promptText.trim() })
+                    notify('Cenário gerado com sucesso pelo Stable Diffusion!', 'ok')
+                  } catch (err: any) {
+                    notify(friendlyError(err, 'Erro ao gerar imagem no Stable Diffusion. Verifique o Cloudflare Tunnel.'), 'error')
+                  } finally {
+                    setSdLoading(false)
+                  }
+                }}
+              >
+                <Sparkles size={14} className={sdLoading ? 'pulse' : ''} />
+                <span>{sdLoading ? 'Gerando com SD...' : 'Gerar Imagem com Stable Diffusion (Hassaku XL)'}</span>
+              </button>
+            </div>
           </div></>}
 
         {step === 2 && <>
@@ -358,7 +385,34 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
           {editing ? (
             <div className="form-card character-editor">
               <div className="protagonist-grid">
-                <div><ImageUpload url={editing.image_url} placeholder="Retrato do personagem" onFile={uploadChar} /></div>
+                <div>
+                  <ImageUpload url={editing.image_url} placeholder="Retrato do personagem" onFile={uploadChar} />
+                  <button
+                    type="button"
+                    className="outline-button light"
+                    style={{ marginTop: '8px', width: '100%', fontSize: '11px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    disabled={sdLoading}
+                    onClick={async () => {
+                      const defaultPrompt = `${editing.name || 'character'}, ${editing.appearance || 'portrait, anime style, highly detailed'}`
+                      const promptText = window.prompt(`Prompt para gerar imagem de ${editing.name || 'personagem'} no Stable Diffusion:`, defaultPrompt)
+                      if (!promptText || !promptText.trim()) return
+                      setSdLoading(true)
+                      notify(`Gerando imagem de ${editing.name || 'personagem'} no Stable Diffusion...`, 'ok')
+                      try {
+                        const b64 = await generateTxt2Img({ prompt: promptText.trim() })
+                        setEditing({ ...editing, image_url: b64 })
+                        notify('Retrato gerado com sucesso!', 'ok')
+                      } catch (err: any) {
+                        notify(friendlyError(err, 'Erro ao gerar imagem no Stable Diffusion.'), 'error')
+                      } finally {
+                        setSdLoading(false)
+                      }
+                    }}
+                  >
+                    <Sparkles size={13} className={sdLoading ? 'pulse' : ''} />
+                    <span>{sdLoading ? 'Gerando...' : 'Gerar com Stable Diffusion'}</span>
+                  </button>
+                </div>
                 <div className="form-stack">
                   <Field label="Nome" placeholder="Como este personagem se chama?" value={editing.name} onChange={ch('name')} />
                   <Field label="Apelido" placeholder="Como é chamado?" value={editing.nickname} onChange={ch('nickname')} />
@@ -375,7 +429,7 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
                   <Sparkles size={14} /> ⭐ O QUE PENSA ATUALMENTE SOBRE VOCÊ (REGRA DE OURO DA IA)
                 </div>
                 <p style={{ fontSize: '11px', color: '#888', margin: '0 0 8px 0', lineHeight: 1.4 }}>
-                  Regra absoluta: O Gemini seguirá à risca este campo como os sentimentos e segredos inegociáveis deste personagem em relação ao protagonista.
+                  Regra absoluta: A IA seguirá à risca este campo como os sentimentos e segredos inegociáveis deste personagem em relação ao protagonista.
                 </p>
                 <Field label="" placeholder="Ex.: Ela finge amizade mas secretamente desconfia de você, querendo descobrir seu passado..." multiline rows={3} value={editing.relationship_to_protagonist} onChange={ch('relationship_to_protagonist')} />
               </div>
@@ -472,7 +526,35 @@ export function Editor({ storyId, onExit, onPlay, onSaveState }: {
           <div className="section-intro"><span className="section-number">05</span><div><h2>Crie seu protagonista</h2><p>Este é o personagem que você controla.</p></div></div>
           {renderAiAssist(4, 'Protagonista')}
           <div className="form-card protagonist-card"><div className="control-badge"><UserRound /> VOCÊ CONTROLA ESTE PERSONAGEM</div>
-            <div className="protagonist-grid"><div><ImageUpload url={player.image_url} placeholder="Seu protagonista" onFile={uploadPlayer} /></div>
+            <div className="protagonist-grid">
+              <div>
+                <ImageUpload url={player.image_url} placeholder="Seu protagonista" onFile={uploadPlayer} />
+                <button
+                  type="button"
+                  className="outline-button light"
+                  style={{ marginTop: '8px', width: '100%', fontSize: '11px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                  disabled={sdLoading}
+                  onClick={async () => {
+                    const defaultPrompt = `${player.name || 'protagonist'}, ${player.appearance || 'portrait, anime style, highly detailed'}`
+                    const promptText = window.prompt('Prompt para gerar imagem do seu protagonista no Stable Diffusion:', defaultPrompt)
+                    if (!promptText || !promptText.trim()) return
+                    setSdLoading(true)
+                    notify('Gerando imagem do protagonista no Stable Diffusion...', 'ok')
+                    try {
+                      const b64 = await generateTxt2Img({ prompt: promptText.trim() })
+                      setPlayer({ image_url: b64 })
+                      notify('Retrato do protagonista gerado com sucesso!', 'ok')
+                    } catch (err: any) {
+                      notify(friendlyError(err, 'Erro ao gerar imagem no Stable Diffusion.'), 'error')
+                    } finally {
+                      setSdLoading(false)
+                    }
+                  }}
+                >
+                  <Sparkles size={13} className={sdLoading ? 'pulse' : ''} />
+                  <span>{sdLoading ? 'Gerando...' : 'Gerar com Stable Diffusion'}</span>
+                </button>
+              </div>
               <div className="form-stack"><Field label="Nome" placeholder="Como seu protagonista se chama?" value={player.name} onChange={(v) => setPlayer({ name: v })} /><Field label="Apelido" placeholder="Como é chamado?" value={player.nickname} onChange={(v) => setPlayer({ nickname: v })} />
                 <div className="two-col"><Field label="Idade" placeholder="Ex.: 24" value={player.age} onChange={(v) => setPlayer({ age: v })} /><Field label="Objetivo" placeholder="O que busca?" value={player.goals} onChange={(v) => setPlayer({ goals: v })} /></div></div></div>
             <Field label="Aparência" placeholder="Como você é fisicamente?" multiline rows={3} value={player.appearance} onChange={(v) => setPlayer({ appearance: v })} />

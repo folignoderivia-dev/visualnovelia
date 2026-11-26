@@ -1,4 +1,4 @@
-/** 30 vozes pré-prontas do Gemini TTS. Entram no plano gratuito da API (sem cobrança por áudio). */
+/** 30 vozes pré-prontas para síntese de voz dos personagens. */
 export const GEMINI_VOICES: { id: string; tone: string }[] = [
   { id: 'Zephyr', tone: 'Brilhante' },
   { id: 'Puck', tone: 'Animada' },

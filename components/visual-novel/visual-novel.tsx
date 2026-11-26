@@ -1,10 +1,12 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, BookOpen, ChevronRight, Save, Settings, Sparkles, Trash2, UserRound, UsersRound, X, Pencil, ImagePlus, Check, RotateCcw, Tag, Map as MapIcon, Smartphone, Heart, MessageCircle, Download, Upload, Phone, Video, Send, Flame, CheckCheck, Swords, Camera, Smile, Plus, Volume2, VolumeX } from 'lucide-react'
+import { ArrowLeft, ArrowRight, BookOpen, ChevronRight, Save, Settings, Sparkles, Trash2, UserRound, UsersRound, X, Pencil, ImagePlus, Check, RotateCcw, Tag, Map as MapIcon, Smartphone, Heart, MessageCircle, Download, Upload, Phone, Video, Send, Flame, CheckCheck, Swords, Camera, Smile, Plus, Volume2, VolumeX, Server } from 'lucide-react'
 import type { Character, PlayerCharacter, Scenario, Story, StoryMemory, StoryMessage, StoryState } from '@/lib/types'
 import * as svc from '@/lib/story/service'
 import { sendPlayerAction, startStory } from '@/lib/gemini/client'
+import { generateTxt2Img } from '@/lib/sd/client'
+import { SettingsModal } from '@/components/ui/settings-modal'
 import { spokenText } from '@/lib/gemini/voices'
 import { playSpeech, stopSpeech } from '@/lib/gemini/speech'
 import { VoiceField } from '@/components/ui/form'
@@ -57,6 +59,8 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
   const [uploadTarget, setUploadTarget] = useState<'scenario' | 'character' | string>(null as any)
   const [editingChar, setEditingChar] = useState<Character | null>(null)
   const [editingPlayer, setEditingPlayer] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [generatingImg, setGeneratingImg] = useState(false)
   const [rulesText, setRulesText] = useState('')
   const [speakingId, setSpeakingId] = useState<string | null>(null)
   const [speakBusy, setSpeakBusy] = useState(false)
@@ -636,6 +640,59 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
     }
   }
 
+  async function handleGenerateScenarioImage() {
+    if (!scenario) return
+    const defaultPrompt = scenario.image_prompt || `${scenario.name}. ${scenario.description || ''}`
+    const userPrompt = window.prompt('Descreva o cenário para gerar no Stable Diffusion (Hassaku XL):', defaultPrompt)
+    if (!userPrompt || !userPrompt.trim()) return
+
+    setGeneratingImg(true)
+    notify('Gerando fundo com Stable Diffusion (Hassaku XL)... Aguarde alguns instantes.', 'ok')
+    try {
+      const b64 = await generateTxt2Img({ prompt: userPrompt.trim() })
+      const up = { ...scenario, image_url: b64 }
+      await svc.saveScenario(up)
+      setScenarios((prev) => prev.map((s) => (s.id === scenario.id ? up : s)))
+      notify('Fundo do cenário gerado com sucesso!', 'ok')
+    } catch (err: any) {
+      notify(friendlyError(err, 'Erro ao gerar imagem no Stable Diffusion. Verifique o Cloudflare Tunnel.'), 'error')
+    } finally {
+      setGeneratingImg(false)
+    }
+  }
+
+  async function handleGenerateCharacterImage(charToGenerate?: Character | PlayerCharacter | null) {
+    if (!charToGenerate) return
+    const defaultPrompt = `${charToGenerate.name}, ${charToGenerate.appearance || 'portrait, anime style'}`
+    const userPrompt = window.prompt(`Descreva a aparência de ${charToGenerate.name || 'personagem'} para o Stable Diffusion:`, defaultPrompt)
+    if (!userPrompt || !userPrompt.trim()) return
+
+    setGeneratingImg(true)
+    notify(`Gerando imagem de ${charToGenerate.name || 'personagem'} no Stable Diffusion...`, 'ok')
+    try {
+      const b64 = await generateTxt2Img({ prompt: userPrompt.trim() })
+      const isPlayer = charToGenerate.id === player?.id
+      if (isPlayer && player) {
+        const up = { ...player, image_url: b64 }
+        await svc.savePlayer(up)
+        setPlayer(up)
+      } else {
+        const c = characters.find((x) => x.id === charToGenerate.id)
+        if (c) {
+          const up = { ...c, image_url: b64 }
+          await svc.saveCharacter(up)
+          setCharacters((prev) => prev.map((x) => (x.id === c.id ? up : x)))
+          if (editingChar?.id === c.id) setEditingChar(up)
+        }
+      }
+      notify('Imagem do personagem gerada com sucesso!', 'ok')
+    } catch (err: any) {
+      notify(friendlyError(err, 'Erro ao gerar imagem no Stable Diffusion. Verifique o Cloudflare Tunnel.'), 'error')
+    } finally {
+      setGeneratingImg(false)
+    }
+  }
+
   async function saveEdit() {
     if (!editingMsg || !current) return
     try {
@@ -962,6 +1019,7 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
           <button className="vn-side-btn" onClick={() => { notify('Progresso salvo automaticamente.'); setShowMobileRight(false); }} title="Salvar progresso"><Save size={15}/> <span>SALVAR</span></button>
           <button className="vn-side-btn" onClick={() => { openPanel('tags'); setShowMobileRight(false); }} title="Gerenciar Tags"><Tag size={15}/> <span>TAGS</span></button>
           <button className="vn-side-btn" onClick={() => { openPanel('theme'); setShowMobileRight(false); }} title="Mudar o tema da narrativa"><Settings size={15}/> <span>TEMA</span></button>
+          <button className="vn-side-btn" onClick={() => { setSettingsOpen(true); setShowMobileRight(false); }} title="Configurações de IA (LM Studio & Stable Diffusion)"><Server size={15}/> <span>APIS / CONFIG</span></button>
           <button className="vn-side-btn" onClick={() => { openPanel('map'); setShowMobileRight(false); }} title="Mapa Mundi"><MapIcon size={15}/> <span>MAPA</span></button>
           <button className="vn-side-btn vn-side-accent" onClick={() => { openPanel('tinder'); setShowMobileRight(false); }} title="App de Encontros"><Smartphone size={15}/> <span>TINDER</span></button>
           <button className="vn-side-btn vn-side-whatsapp" onClick={() => { openPanel('whatsapp'); setShowMobileRight(false); }} title="Chat Celular"><MessageCircle size={15}/> <span>WHATSAPP</span></button>
@@ -1027,9 +1085,32 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
         </div>
 
         {scenario && (
-          <button className="icon-button light edit-scenario-bg" aria-label="Alterar Fundo" title="Alterar fundo do cenário" onClick={(e) => { e.stopPropagation(); setUploadTarget('scenario'); fileInputRef.current?.click() }}>
-            <ImagePlus size={18} />
-          </button>
+          <div style={{ position: 'absolute', top: '1rem', right: '1rem', zIndex: 10, display: 'flex', gap: '6px' }}>
+            <button
+              className="icon-button light generate-scenario-bg"
+              aria-label="Gerar Fundo com IA"
+              title="Gerar fundo do cenário com Stable Diffusion (Hassaku XL)"
+              disabled={generatingImg}
+              onClick={(e) => {
+                e.stopPropagation()
+                handleGenerateScenarioImage()
+              }}
+            >
+              <Sparkles size={18} className={generatingImg ? 'pulse' : ''} />
+            </button>
+            <button
+              className="icon-button light edit-scenario-bg"
+              aria-label="Alterar Fundo"
+              title="Upload manual de imagem do cenário"
+              onClick={(e) => {
+                e.stopPropagation()
+                setUploadTarget('scenario')
+                fileInputRef.current?.click()
+              }}
+            >
+              <ImagePlus size={18} />
+            </button>
+          </div>
         )}
 
         {/* SPRITE DO PERSONAGEM EM PÉ NO CENÁRIO (Sem atravessar o diálogo, com moldura e alta definição) */}
@@ -1038,9 +1119,32 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
             <div className="novel-portrait-inner">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src={speakerImg} alt={speaker.name} />
-              <button className="icon-button edit-char-img" aria-label="Alterar Imagem do Personagem" title="Alterar imagem do personagem" onClick={(e) => { e.stopPropagation(); setUploadTarget('character'); fileInputRef.current?.click() }}>
-                <ImagePlus size={16} />
-              </button>
+              <div style={{ position: 'absolute', bottom: '1rem', right: '-2.5rem', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <button
+                  className="icon-button light generate-char-img"
+                  aria-label="Gerar Personagem com IA"
+                  title="Gerar retrato com Stable Diffusion (Hassaku XL)"
+                  disabled={generatingImg}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleGenerateCharacterImage(speaker)
+                  }}
+                >
+                  <Sparkles size={16} className={generatingImg ? 'pulse' : ''} />
+                </button>
+                <button
+                  className="icon-button edit-char-img"
+                  aria-label="Alterar Imagem do Personagem"
+                  title="Alterar imagem do personagem"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setUploadTarget('character')
+                    fileInputRef.current?.click()
+                  }}
+                >
+                  <ImagePlus size={16} />
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -1773,7 +1877,7 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
                       <Sparkles size={13} /> ⭐ O QUE PENSA ATUALMENTE SOBRE VOCÊ (REGRA DE OURO DA IA)
                     </div>
                     <p style={{ fontSize: '10px', color: '#aaa', margin: '0 0 6px 0', lineHeight: 1.4 }}>
-                      Regra de ouro inegociável: O Gemini seguirá à risca este campo para ditar o comportamento e as intenções reais deste personagem.
+                      Regra de ouro inegociável: A IA seguirá à risca este campo para ditar o comportamento e as intenções reais deste personagem.
                     </p>
                     <textarea value={editingChar.relationship_to_protagonist} onChange={(e) => setEditingChar({ ...editingChar, relationship_to_protagonist: e.target.value })} rows={3} placeholder="O que este personagem pensa secretamente sobre você agora..." style={{ width: '100%', background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(229,184,105,0.3)', borderRadius: '4px', color: '#fff', padding: '8px', fontSize: '12px' }} />
                   </div>
@@ -2196,6 +2300,7 @@ export function VisualNovel({ storyId, onBack, onEdit }: { storyId: string; onBa
           </div>
         )
       })()}
+      <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </main>
   )
 }

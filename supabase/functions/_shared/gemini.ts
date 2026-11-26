@@ -1,112 +1,130 @@
-// Cliente mínimo da API REST do Google Gemini (a chave fica SOMENTE aqui, no backend).
+// Cliente OpenAI-compatível para LM Studio (via Cloudflare Tunnel)
+// Remove filtros de segurança e se comunica via POST {LLM_URL}/v1/chat/completions com header Authorization: Bearer lm-studio
 import { HttpError, parseJson } from './core.ts'
 
 export { parseJson }
 
-const MODEL = () => Deno.env.get('GEMINI_MODEL') || 'gemini-3.5-flash-lite'
-const TIMEOUT_MS = 50_000
+const DEFAULT_LLM_URL = 'https://secondary-controversy-stainless-ellen.trycloudflare.com'
+const TIMEOUT_MS = 60_000
 
-export async function callGemini(opts: {
+function normalizeUrl(url?: string | null): string {
+  if (!url) return ''
+  return url.trim().replace(/\/+$/, '')
+}
+
+export async function callLlm(opts: {
   system: string
   prompt: string
   schema?: Record<string, unknown>
   temperature?: number
   maxOutputTokens?: number
   image?: string // data URL
+  llmUrl?: string
 }): Promise<string> {
-  const key = Deno.env.get('GEMINI_API_KEY')
-  if (!key) throw new HttpError(503, 'ai_not_configured', 'A IA ainda não foi configurada neste projeto.')
+  const rawUrl =
+    opts.llmUrl ||
+    Deno.env.get('LLM_API_URL') ||
+    Deno.env.get('NEXT_PUBLIC_LLM_API_URL') ||
+    DEFAULT_LLM_URL
 
-  const model = MODEL()
-  const parts: any[] = [{ text: opts.prompt }]
+  const baseUrl = normalizeUrl(rawUrl) || DEFAULT_LLM_URL
+  const endpoint = `${baseUrl}/v1/chat/completions`
+
+  let userContent: any = opts.prompt
   if (opts.image) {
-    const commaIdx = opts.image.indexOf(',')
-    if (commaIdx !== -1) {
-      const mimeMatch = opts.image.substring(0, commaIdx).match(/data:([^;]+);base64/)
-      const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg'
-      const base64Data = opts.image.substring(commaIdx + 1).replace(/\s/g, '')
-      parts.push({ inlineData: { mimeType, data: base64Data } })
-    }
+    userContent = [
+      { type: 'text', text: opts.prompt },
+      { type: 'image_url', image_url: { url: opts.image } },
+    ]
   }
 
-  const safety = (threshold: string) => [
-    'HARM_CATEGORY_HARASSMENT',
-    'HARM_CATEGORY_HATE_SPEECH',
-    'HARM_CATEGORY_SEXUALLY_EXPLICIT',
-    'HARM_CATEGORY_DANGEROUS_CONTENT',
-  ].map((category) => ({ category, threshold }))
+  const systemMsg = opts.schema
+    ? `${opts.system}\n\nIMPORTANTE: Sua resposta DEVE ser OBRIGATORIAMENTE um objeto JSON estritamente válido, sem blocos de texto ou explicações fora do JSON, seguindo esta estrutura:\n${JSON.stringify(opts.schema, null, 2)}`
+    : opts.system
 
-  const delays = [2000, 4000, 0]
-  let attempts = 0
-  let safetyLevel = 'BLOCK_NONE'
+  const body: Record<string, any> = {
+    model: 'local-model',
+    messages: [
+      { role: 'system', content: systemMsg },
+      { role: 'user', content: userContent },
+    ],
+    temperature: opts.temperature ?? 0.8,
+    max_tokens: opts.maxOutputTokens ?? 3072,
+    response_format: { type: 'json_object' },
+  }
 
-  while (attempts < 3) {
-    attempts++
-    const body = {
-      systemInstruction: { parts: [{ text: opts.system }] },
-      contents: [{ role: 'user', parts }],
-      safetySettings: safety(safetyLevel),
-      generationConfig: {
-        temperature: opts.temperature ?? 0.9,
-        maxOutputTokens: opts.maxOutputTokens ?? 3072,
-        ...(opts.schema ? { responseMimeType: 'application/json', responseSchema: opts.schema } : {}),
+  let res: Response
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer lm-studio',
       },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    })
+  } catch (e) {
+    console.error(`[llm] falha de rede/timeout:`, e)
+    if ((e as Error)?.name === 'TimeoutError') {
+      throw new HttpError(504, 'ai_timeout', 'A IA demorou demais para responder. Verifique sua conexão com o LM Studio.')
     }
-    let res: Response
+    throw new HttpError(503, 'ai_unavailable', 'Não foi possível conectar à IA de Texto (LM Studio). Verifique o Cloudflare Tunnel.')
+  }
+
+  // Se o modelo rejeitar response_format, tenta sem ele
+  if (res.status === 400 && body.response_format) {
+    delete body.response_format
     try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer lm-studio',
+        },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(TIMEOUT_MS),
       })
-    } catch (e) {
-      console.error(`[gemini] falha de rede/timeout (tentativa ${attempts})`, e)
-      if ((e as Error)?.name === 'TimeoutError') throw new HttpError(504, 'ai_timeout', 'O narrador demorou demais para responder. Tente novamente.')
-      throw new HttpError(503, 'ai_unavailable', 'O narrador está indisponível no momento. Tente novamente em instantes.')
+    } catch {
+      // Ignora erro no retry
     }
-
-    if (res.status === 503) {
-      console.warn(`[gemini] 503 recebido. Tentativa ${attempts} falhou.`)
-      if (attempts < 3) {
-        await new Promise((r) => setTimeout(r, delays[attempts - 1]))
-        continue // Retry
-      }
-    }
-
-    if (!res.ok) {
-      console.error('[gemini] erro', res.status, (await res.text()).slice(0, 500))
-      if (res.status === 429) throw new HttpError(429, 'ai_rate_limit', 'O narrador está sobrecarregado. Aguarde alguns segundos.')
-      if (res.status === 400 || res.status === 403) throw new HttpError(503, 'ai_config_error', 'A chave da IA parece inválida ou sem permissão. Verifique a configuração.')
-      throw new HttpError(503, 'ai_unavailable', 'O narrador está indisponível no momento. Tente novamente em instantes.')
-    }
-
-    const data = await res.json()
-    const cand = data?.candidates?.[0]
-    const text = cand?.content?.parts?.map((p: any) => p.text ?? '').join('') ?? ''
-    
-    const blocked = Boolean(data?.promptFeedback?.blockReason) || cand?.finishReason === 'SAFETY'
-    if (blocked && !text.trim() && safetyLevel !== 'OFF') {
-      safetyLevel = 'OFF'
-      attempts--
-      continue
-    }
-    if (blocked && !text.trim()) {
-      throw new HttpError(422, 'ai_blocked', 'O narrador não pôde continuar com essa ação. Tente reformular.')
-    }
-    
-    if (cand?.finishReason === 'MAX_TOKENS') {
-      console.error('[gemini] resposta truncada (MAX_TOKENS)')
-      throw new HttpError(502, 'ai_bad_format', 'O narrador respondeu de forma incompleta. Tente novamente.')
-    }
-    
-    if (!text.trim()) {
-      console.error('[gemini] resposta vazia', JSON.stringify(data).slice(0, 500))
-      throw new HttpError(502, 'ai_empty', 'O narrador não respondeu. Tente reformular sua ação.')
-    }
-    
-    return text
   }
 
-  throw new HttpError(503, 'ai_unavailable', 'O narrador está indisponível no momento (tentativas excedidas).')
+  // Se o modelo falhar por causa da imagem multimodal, tenta novamente apenas com o texto
+  if (!res.ok && opts.image) {
+    body.messages[1].content = opts.prompt
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer lm-studio',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      })
+    } catch {
+      // Ignora erro no retry
+    }
+  }
+
+  if (!res.ok) {
+    const errText = (await res.text().catch(() => '')).slice(0, 500)
+    console.error('[llm] erro HTTP', res.status, errText)
+    throw new HttpError(503, 'ai_unavailable', `Erro ao comunicar com o LM Studio (${res.status}). Verifique se o modelo está carregado.`)
+  }
+
+  const data = await res.json()
+  const text = data?.choices?.[0]?.message?.content ?? ''
+
+  if (!text.trim()) {
+    console.error('[llm] resposta vazia', JSON.stringify(data).slice(0, 500))
+    throw new HttpError(502, 'ai_empty', 'A IA não devolveu resposta. Tente novamente.')
+  }
+
+  return text
 }
+
+// Alias para compatibilidade retroativa com código existente
+export const callGemini = callLlm
+export const callGeminiLoose = callLlm

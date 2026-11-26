@@ -20,7 +20,7 @@ export function Field({ label, placeholder, multiline = false, value, onChange, 
   )
 }
 
-/** Voz pré-pronta da biblioteca gratuita do Gemini TTS. */
+/** Voz pré-pronta do personagem. */
 export function VoiceField({ value, onChange, light = false }: {
   value: string; onChange: (v: string) => void; light?: boolean
 }) {
@@ -32,12 +32,12 @@ export function VoiceField({ value, onChange, light = false }: {
     try {
       await playSpeech({ text: 'Olá. Esta é a minha voz nesta história.', voice: value })
     } catch (err) {
-      notify(friendlyError(err, 'Não foi possível reproduzir a voz. Publique a função speak-line e confira a chave do Gemini.'), 'error')
+      notify(friendlyError(err, 'Não foi possível reproduzir a voz no navegador.'), 'error')
     } finally { setBusy(false) }
   }
   return (
     <label className="field">
-      <span>Voz <em>biblioteca gratuita do Gemini</em></span>
+      <span>Voz do Personagem <em>(Síntese de Voz)</em></span>
       <div className="voice-row">
         <select value={value} aria-label="Voz do personagem" onChange={(e) => { stopSpeech(); onChange(e.target.value) }}>
           <option value="">Sem voz</option>

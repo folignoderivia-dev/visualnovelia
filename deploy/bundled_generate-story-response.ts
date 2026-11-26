@@ -243,76 +243,94 @@ async function assertStoryOwner(ctx, storyId) {
   return data;
 }
 
-// supabase/functions/_shared/gemini.ts
-var MODEL = () => Deno.env.get("GEMINI_MODEL") || "gemini-3.5-flash-lite";
-var TIMEOUT_MS = 5e4;
+// LM Studio OpenAI-compatible client
+var DEFAULT_LLM_URL = "https://secondary-controversy-stainless-ellen.trycloudflare.com";
+var currentReqLlmUrl = undefined;
+function normalizeUrl(url) {
+  if (!url) return "";
+  return url.trim().replace(/\/+$/, "");
+}
 async function callGemini(opts) {
-  const key = Deno.env.get("GEMINI_API_KEY");
-  if (!key) throw new HttpError(503, "ai_not_configured", "A IA ainda n\xE3o foi configurada neste projeto.");
-  const model = MODEL();
-  const parts = [{ text: opts.prompt }];
+  const rawUrl = opts.llmUrl || currentReqLlmUrl || Deno.env.get("LLM_API_URL") || Deno.env.get("NEXT_PUBLIC_LLM_API_URL") || DEFAULT_LLM_URL;
+  const baseUrl = normalizeUrl(rawUrl) || DEFAULT_LLM_URL;
+  const endpoint = `${baseUrl}/v1/chat/completions`;
+
+  let userContent = opts.prompt;
   if (opts.image) {
-    const match = opts.image.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
-    if (match) {
-      parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
-    }
+    userContent = [
+      { type: "text", text: opts.prompt },
+      { type: "image_url", image_url: { url: opts.image } }
+    ];
   }
+
+  const systemMsg = opts.schema
+    ? `${opts.system}\n\nIMPORTANTE: Sua resposta DEVE ser OBRIGATORIAMENTE um objeto JSON estritamente válido, sem texto explicativo fora do JSON:\n${JSON.stringify(opts.schema, null, 2)}`
+    : opts.system;
+
   const body = {
-    systemInstruction: { parts: [{ text: opts.system }] },
-    contents: [{ role: "user", parts }],
-    generationConfig: {
-      temperature: opts.temperature ?? 0.9,
-      maxOutputTokens: opts.maxOutputTokens ?? 3072,
-      ...opts.schema ? { responseMimeType: "application/json", responseSchema: opts.schema } : {}
-    }
+    model: "local-model",
+    messages: [
+      { role: "system", content: systemMsg },
+      { role: "user", content: userContent }
+    ],
+    temperature: opts.temperature ?? 0.8,
+    max_tokens: opts.maxOutputTokens ?? 3072,
+    response_format: { type: "json_object" }
   };
-  const delays = [2e3, 4e3, 0];
-  let attempts = 0;
-  while (attempts < 3) {
-    attempts++;
-    let res;
-    try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(TIMEOUT_MS)
-      });
-    } catch (e) {
-      console.error(`[gemini] falha de rede/timeout (tentativa ${attempts})`, e);
-      if (e?.name === "TimeoutError") throw new HttpError(504, "ai_timeout", "O narrador demorou demais para responder. Tente novamente.");
-      throw new HttpError(503, "ai_unavailable", "O narrador est\xE1 indispon\xEDvel no momento. Tente novamente em instantes.");
-    }
-    if (res.status === 503) {
-      console.warn(`[gemini] 503 recebido. Tentativa ${attempts} falhou.`);
-      if (attempts < 3) {
-        await new Promise((r) => setTimeout(r, delays[attempts - 1]));
-        continue;
-      }
-    }
-    if (!res.ok) {
-      console.error("[gemini] erro", res.status, (await res.text()).slice(0, 500));
-      if (res.status === 429) throw new HttpError(429, "ai_rate_limit", "O narrador est\xE1 sobrecarregado. Aguarde alguns segundos.");
-      if (res.status === 400 || res.status === 403) throw new HttpError(503, "ai_config_error", "A chave da IA parece inv\xE1lida ou sem permiss\xE3o. Verifique a configura\xE7\xE3o.");
-      throw new HttpError(503, "ai_unavailable", "O narrador est\xE1 indispon\xEDvel no momento. Tente novamente em instantes.");
-    }
-    const data = await res.json();
-    const cand = data?.candidates?.[0];
-    const text = cand?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
-    if (data?.promptFeedback?.blockReason || cand?.finishReason === "SAFETY") {
-      throw new HttpError(422, "ai_blocked", "O narrador n\xE3o p\xF4de continuar com essa a\xE7\xE3o. Tente reformular.");
-    }
-    if (cand?.finishReason === "MAX_TOKENS") {
-      console.error("[gemini] resposta truncada (MAX_TOKENS)");
-      throw new HttpError(502, "ai_bad_format", "O narrador respondeu de forma incompleta. Tente novamente.");
-    }
-    if (!text.trim()) {
-      console.error("[gemini] resposta vazia", JSON.stringify(data).slice(0, 500));
-      throw new HttpError(502, "ai_empty", "O narrador n\xE3o respondeu. Tente reformular sua a\xE7\xE3o.");
-    }
-    return text;
+
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer lm-studio"
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(6e4)
+    });
+  } catch (e) {
+    console.error("[llm] falha de rede/timeout", e);
+    if (e?.name === "TimeoutError") throw new HttpError(504, "ai_timeout", "A IA demorou demais para responder. Verifique sua conexão com o LM Studio.");
+    throw new HttpError(503, "ai_unavailable", "Não foi possível conectar à IA de Texto (LM Studio). Verifique o Cloudflare Tunnel.");
   }
-  throw new HttpError(503, "ai_unavailable", "O narrador est\xE1 indispon\xEDvel no momento (tentativas excedidas).");
+
+  if (res.status === 400 && body.response_format) {
+    delete body.response_format;
+    try {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer lm-studio" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(6e4)
+      });
+    } catch {}
+  }
+
+  if (!res.ok && opts.image) {
+    body.messages[1].content = opts.prompt;
+    try {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer lm-studio" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(6e4)
+      });
+    } catch {}
+  }
+
+  if (!res.ok) {
+    const errText = (await res.text().catch(() => "")).slice(0, 500);
+    console.error("[llm] erro HTTP", res.status, errText);
+    throw new HttpError(503, "ai_unavailable", `Erro ao comunicar com o LM Studio (${res.status}). Verifique se o modelo está carregado.`);
+  }
+
+  const data = await res.json();
+  const text = data?.choices?.[0]?.message?.content ?? "";
+  if (!text.trim()) {
+    throw new HttpError(502, "ai_empty", "A IA não devolveu resposta. Tente novamente.");
+  }
+  return text;
 }
 
 // supabase/functions/_shared/summarize.ts
@@ -430,6 +448,7 @@ Deno.serve(async (req) => {
     if (req.method !== "POST") throw new HttpError(405, "method_not_allowed", "M\xE9todo n\xE3o permitido.");
     const ctx = await authenticate(req);
     const body = await req.json().catch(() => ({}));
+    currentReqLlmUrl = normalizeUrl(body.llm_url);
     const story = await assertStoryOwner(ctx, body.story_id);
     const { admin, userEmail, userId } = ctx;
     const ADMIN_EMAILS = ["guifoligno@gmail.com", "guilhermefoligno@gmail.com"];
